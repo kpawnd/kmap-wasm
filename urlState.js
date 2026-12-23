@@ -1,37 +1,31 @@
-export const URLState = {
-    encodeState(numVars, minterms, dontCares) {
-        const params = new URLSearchParams();
-        params.set('v', numVars);
-        params.set('m', minterms.join(','));
-        if (dontCares.length > 0) {
-            params.set('d', dontCares.join(','));
-        }
-        return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
-    },
-    
-    decodeState() {
-        const params = new URLSearchParams(window.location.search);
-        if (!params.has('v') || !params.has('m')) {
-            return null;
-        }
-        
-        const numVars = parseInt(params.get('v'));
-        const minterms = params.get('m').split(',').map(x => parseInt(x.trim())).filter(x => !isNaN(x));
-        const dontCares = params.has('d') 
-            ? params.get('d').split(',').map(x => parseInt(x.trim())).filter(x => !isNaN(x))
-            : [];
-        
+// Shareable links: ?v=<variables>&m=<minterms>&d=<don't cares>, with
+// minterms written compactly ("0-3, 8").
+
+import { formatIndexList, parseIndexList } from './expressionParser.js';
+import { MAX_VARS } from './solver.js';
+
+export function stateURL({ numVars, minterms, dontCares }) {
+    // Digits, commas and hyphens are URL-safe, so the query stays readable.
+    const list = l => formatIndexList(l).replace(/\s/g, '');
+    const query = `v=${numVars}&m=${list(minterms)}${dontCares.length ? `&d=${list(dontCares)}` : ''}`;
+    return `${location.origin}${location.pathname}?${query}`;
+}
+
+/** The problem encoded in the current URL, or null if absent or invalid. */
+export function readStateFromURL() {
+    const params = new URLSearchParams(location.search);
+    const numVars = Number(params.get('v'));
+    if (!params.has('m') || !Number.isInteger(numVars) || numVars < 2 || numVars > MAX_VARS) return null;
+    try {
+        const minterms = parseIndexList(params.get('m'), numVars);
+        const dontCares = parseIndexList(params.get('d') ?? '', numVars).filter(m => !minterms.includes(m));
         return { numVars, minterms, dontCares };
-    },
-    
-    loadFromURL() {
-        const state = this.decodeState();
-        if (state) {
-            document.getElementById('variables').value = state.numVars;
-            document.getElementById('minterms').value = state.minterms.join(', ');
-            document.getElementById('dontcares').value = state.dontCares.join(', ');
-            return true;
-        }
-        return false;
+    } catch {
+        return null;
     }
-};
+}
+
+/** Mirrors the current problem in the address bar without adding history. */
+export function writeStateToURL(problem) {
+    history.replaceState(null, '', stateURL(problem));
+}

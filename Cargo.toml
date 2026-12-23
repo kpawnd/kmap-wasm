@@ -1,24 +1,18 @@
 [package]
 name = "kmap_solver"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
-wasm-bindgen = "0.2"
-serde = { version = "1.0", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
-console_error_panic_hook = { version = "0.1", optional = true }
-
-[dev-dependencies]
-wasm-bindgen-test = "0.3"
-
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
+panic = "abort"
+strip = true
 
-[features]
-default = ["console_error_panic_hook"]
+# The exhaustive tests are slow without optimisation.
+[profile.test]
+opt-level = 3

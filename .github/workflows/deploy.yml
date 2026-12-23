@@ -23,19 +23,27 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Test the solver
+        run: cargo test --release
 
-      - name: Build WASM with wasm-pack
-        working-directory: .
+      - name: Build the WebAssembly module
         run: |
-          wasm-pack build --release --target web --out-dir ./web/pkg
+          cargo build --release --lib --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/kmap_solver.wasm pkg/kmap_solver.wasm
+
+      - name: Assemble the site
+        run: |
+          mkdir -p _site/pkg
+          cp index.html *.js *.css _site/
+          cp pkg/kmap_solver.wasm _site/pkg/
 
       - name: Upload static site
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
   deploy:
     needs: build

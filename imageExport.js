@@ -1,73 +1,48 @@
-export const ImageExporter = {
-    async exportKMapAsPNG() {
-        const kmapSection = document.getElementById('kmapSection');
-        
-        if (!kmapSection || kmapSection.style.display === 'none') {
-            alert('Please solve a K-map first before exporting.');
-            return;
-        }
-        
-        try {
-            if (!window.html2canvas) {
-                alert('Export library not loaded. Please refresh the page.');
-                return;
-            }
-            
-            const canvas = await html2canvas(kmapSection, {
-                backgroundColor: '#ffffff',
-                scale: 2,
-                logging: false
-            });
-            
-            canvas.toBlob((blob) => {
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `kmap-${new Date().toISOString().slice(0, 10)}.png`;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-                
-                this.showNotification('✓ K-map exported successfully!');
-            });
-        } catch (error) {
-            console.error('Export failed:', error);
-            alert('Failed to export image. Please try again.');
-        }
-    },
-    
-    showNotification(message, type = 'success') {
-        // Remove any existing popup immediately
-        document.querySelectorAll('.popup-overlay').forEach(el => el.remove());
-        
-        // Create popup overlay
-        const overlay = document.createElement('div');
-        overlay.className = 'popup-overlay';
-        
-        const popup = document.createElement('div');
-        popup.className = 'popup-modal';
-        
-        const iconMap = {
-            success: '✓',
-            error: '✗',
-            info: 'ℹ',
-            warning: '⚠'
-        };
-        
-        const icon = iconMap[type] || iconMap.success;
-        popup.innerHTML = `
-            <div class="popup-icon ${type}">${icon}</div>
-            <div class="popup-message">${message}</div>
-        `;
-        
-        overlay.appendChild(popup);
-        document.body.appendChild(overlay);
-        
-        // Close on click
-        overlay.addEventListener('click', () => overlay.remove());
-        
-        // Auto-close after 1.5 seconds
-        setTimeout(() => overlay.remove(), 1500);
+// PNG export (html2canvas is fetched on first use) and toast notifications.
+
+const HTML2CANVAS_URL = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.esm.js';
+let html2canvasPromise = null;
+
+export async function exportElementAsPNG(element, filename) {
+    html2canvasPromise ??= import(HTML2CANVAS_URL).then(m => m.default);
+    let html2canvas;
+    try {
+        html2canvas = await html2canvasPromise;
+    } catch (err) {
+        html2canvasPromise = null;
+        throw new Error('Could not load the export library. Check your connection.');
     }
-};
+    const canvas = await html2canvas(element, {
+        backgroundColor: getComputedStyle(document.body).backgroundColor,
+        scale: Math.max(2, window.devicePixelRatio || 1),
+        logging: false,
+    });
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('The browser could not encode the image.');
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement('a'), { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+const ICONS = { success: '✓', error: '✗', info: 'ℹ', warning: '⚠' };
+
+/** A short toast in the corner; clicking dismisses it. */
+export function showNotification(message, type = 'success') {
+    document.querySelectorAll('.toast').forEach(t => t.remove());
+    const toast = document.createElement('div');
+    toast.className = `toast toast-${type}`;
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    const icon = document.createElement('span');
+    icon.className = 'toast-icon';
+    icon.textContent = ICONS[type] ?? ICONS.info;
+    const text = document.createElement('span');
+    text.textContent = message;
+    toast.append(icon, text);
+    toast.addEventListener('click', () => toast.remove());
+    document.body.append(toast);
+    setTimeout(() => toast.classList.add('toast-out'), 2200);
+    setTimeout(() => toast.remove(), 2600);
+}

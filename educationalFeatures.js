@@ -1,830 +1,505 @@
-export class EducationalFeatures {
-    constructor(options = {}) {
-        this.currentTutorialStep = 0;
-        this.tutorialData = null;
-        this.quizData = null;
-        this.currentQuizQuestion = 0;
-        this.quizScore = 0;
-        this.hintTimeout = null;
-        
-        // Optional callbacks
-        this.switchInputMode = options.switchInputMode || (() => {});
-        this.showNotification = options.showNotification || ((msg, type) => alert(msg));
+// Learn mode: step-by-step tutorials, practice problems with answer checking,
+// and quizzes. Tutorial text and quiz answers are computed by the solver, so
+// they cannot drift from what the solver actually does.
 
-        this.init();
+import { VAR_NAMES, cubeMinterms, cubeText } from './solver.js';
+import { ParseError, formatIndexList, parseExpression } from './expressionParser.js';
+import { drawLoops, kmapLayout, renderKMap } from './kmap.js';
+
+const $ = id => document.getElementById(id);
+
+const TUTORIALS = {
+    simple: { numVars: 2, minterms: [0, 1], dontCares: [] },
+    medium: { numVars: 3, minterms: [0, 2, 4, 5, 6], dontCares: [] },
+    complex: { numVars: 4, minterms: [0, 2, 5, 7, 8, 10, 13, 15], dontCares: [] },
+    dontcare: { numVars: 4, minterms: [1, 3, 7, 11, 15], dontCares: [0, 2, 5] },
+};
+
+const PRACTICE = { easy: 2, medium: 3, hard: 4 };
+const QUIZ_LENGTH = 5;
+
+const randInt = n => Math.floor(Math.random() * n);
+
+function shuffle(list) {
+    const a = [...list];
+    for (let i = a.length - 1; i > 0; i--) {
+        const j = randInt(i + 1);
+        [a[i], a[j]] = [a[j], a[i]];
     }
+    return a;
+}
 
-    init() {
-        // Wait for DOM to be ready
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', () => {
-                this.bindEvents();
-                this.loadQuizData();
-            });
-        } else {
-            this.bindEvents();
-            this.loadQuizData();
+/** "F(A,B,C) = Σm(0, 2) + d(5)" */
+function problemText({ numVars, minterms, dontCares }) {
+    const dc = dontCares.length ? ` + d(${formatIndexList(dontCares)})` : '';
+    return `F(${VAR_NAMES.slice(0, numVars).join(',')}) = Σm(${formatIndexList(minterms)})${dc}`;
+}
+
+/** A random problem whose answer is not a constant. */
+function randomProblem(numVars, { dcRate = 0, density = 0.45 } = {}) {
+    const size = 1 << numVars;
+    for (;;) {
+        const minterms = [];
+        const dontCares = [];
+        for (let m = 0; m < size; m++) {
+            const r = Math.random();
+            if (r < density) minterms.push(m);
+            else if (r < density + dcRate) dontCares.push(m);
         }
+        if (minterms.length >= 2 && minterms.length + dontCares.length < size) return { numVars, minterms, dontCares };
+    }
+}
+
+/** How a cube reads off the map: which variables stay fixed. */
+function explainTerm(cube, numVars) {
+    const fixed = cube.literals.map(l => `${l.name} = ${l.negated ? 0 : 1}`);
+    const free = VAR_NAMES.slice(0, numVars).filter(v => !cube.literals.some(l => l.name === v));
+    const cells = cube.minterms.length;
+    const changing = free.length ? `${free.join(', ')} change${free.length === 1 ? 's' : ''}` : 'nothing changes';
+    return `Group m(${formatIndexList(cube.minterms)}), ${cells} cell${cells === 1 ? '' : 's'}: ${fixed.join(', ') || 'no variable'} stay${fixed.length === 1 ? 's' : ''} fixed while ${changing}, giving ${cube.text}.`;
+}
+
+export class EducationalFeatures {
+    /**
+     * @param {object} o
+     * @param {(n: number, on: number[], dc: number[]) => object} o.solve
+     * @param {(problem: object, opts?: {solveNow?: boolean}) => void} o.presentProblem
+     * @param {(msg: string, type?: string) => void} o.showNotification
+     */
+    constructor({ solve, presentProblem, showNotification }) {
+        this.solve = solve;
+        this.presentProblem = presentProblem;
+        this.notify = showNotification;
+        this.tutorial = null;
+        this.practice = null;
+        this.quiz = null;
+        this.bindEvents();
     }
 
     bindEvents() {
-        // Mode switching
-        document.getElementById('modeLearn').addEventListener('click', () => {
-            this.switchToLearnMode();
-        });
-
-        // Learning mode buttons
-        document.getElementById('learnTutorial').addEventListener('click', () => {
-            this.showTutorialControls();
-        });
-
-        document.getElementById('learnPractice').addEventListener('click', () => {
-            this.showPracticeControls();
-        });
-
-        document.getElementById('learnQuiz').addEventListener('click', () => {
-            this.showQuizControls();
-        });
-
-        // Tutorial controls
-        document.getElementById('startTutorial').addEventListener('click', () => {
-            this.startTutorial();
-        });
-
-        document.getElementById('prevStep').addEventListener('click', () => {
-            this.previousTutorialStep();
-        });
-
-        document.getElementById('nextStep').addEventListener('click', () => {
-            this.nextTutorialStep();
-        });
-
-        // Practice controls
-        document.getElementById('generatePractice').addEventListener('click', () => {
-            this.generatePracticeProblem();
-        });
-
-        // Quiz controls
-        document.getElementById('startQuiz').addEventListener('click', () => {
-            this.startQuiz();
-        });
-
-        document.getElementById('retakeQuiz').addEventListener('click', () => {
-            this.startQuiz();
-        });
-
-        // Modal controls
-        document.getElementById('closeTutorial').addEventListener('click', () => {
-            this.closeTutorial();
-        });
-
-        document.getElementById('closeQuiz').addEventListener('click', () => {
-            this.closeQuiz();
-        });
-
-        // Quiz answer buttons
-        document.querySelectorAll('.quiz-answer-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                this.selectQuizAnswer(e.target.dataset.answer);
+        const panels = { learnTutorial: 'tutorialControls', learnPractice: 'practiceControls', learnQuiz: 'quizControls' };
+        for (const [button, panel] of Object.entries(panels)) {
+            $(button).addEventListener('click', () => {
+                for (const [b, p] of Object.entries(panels)) {
+                    $(b).classList.toggle('active', b === button);
+                    $(p).hidden = b !== button;
+                }
             });
+        }
+        $('startTutorial').addEventListener('click', () => this.startTutorial());
+        $('prevStep').addEventListener('click', () => this.stepTutorial(-1));
+        $('nextStep').addEventListener('click', () => this.stepTutorial(1));
+        $('closeTutorial').addEventListener('click', () => this.closeModal('tutorialModal'));
+
+        $('generatePractice').addEventListener('click', () => this.newPractice());
+        $('checkPractice').addEventListener('click', () => this.checkPractice());
+        $('practiceAnswer').addEventListener('keydown', e => {
+            if (e.key === 'Enter') this.checkPractice();
+        });
+        $('showPractice').addEventListener('click', () => {
+            if (this.practice) this.presentProblem(this.practice.problem);
         });
 
-        // Hint system
-        document.getElementById('closeHint').addEventListener('click', () => {
-            this.hideHint();
+        $('startQuiz').addEventListener('click', () => this.startQuiz());
+        $('retakeQuiz').addEventListener('click', () => this.startQuiz());
+        $('quizNext').addEventListener('click', () => this.nextQuestion());
+        $('closeQuiz').addEventListener('click', () => this.closeModal('quizModal'));
+        document.querySelectorAll('.quiz-answer-btn').forEach((btn, i) => btn.addEventListener('click', () => this.answer(i)));
+
+        // Close modals with Escape or a click on the backdrop.
+        for (const id of ['tutorialModal', 'quizModal']) {
+            $(id).addEventListener('click', e => {
+                if (e.target.id === id) this.closeModal(id);
+            });
+        }
+        document.addEventListener('keydown', e => {
+            if (e.key !== 'Escape') return;
+            for (const id of ['tutorialModal', 'quizModal']) if (!$(id).hidden) this.closeModal(id);
+        });
+        window.addEventListener('resize', () => {
+            if (this.tutorial && !$('tutorialModal').hidden) this.renderStep();
         });
     }
 
-    switchToLearnMode() {
-        // Update UI mode
-        document.querySelectorAll('.btn-mode').forEach(btn => btn.classList.remove('active'));
-        document.getElementById('modeLearn').classList.add('active');
-
-        // Show learning inputs
-        this.showInputSection('learnInput');
-
-        // Hide solve button initially
-        document.getElementById('solveBtn').style.display = 'none';
+    openModal(id) {
+        $(id).hidden = false;
+        $(id).querySelector('.modal-close').focus();
     }
 
-    showInputSection(sectionId) {
-        const sections = ['mintermInputs', 'expressionInput', 'interactiveInput', 'learnInput'];
-        sections.forEach(id => {
-            document.getElementById(id).style.display = id === sectionId ? 'block' : 'none';
-        });
+    closeModal(id) {
+        $(id).hidden = true;
     }
 
-    showTutorialControls() {
-        document.querySelectorAll('.btn-outline').forEach(btn => btn.classList.remove('active'));
-        document.getElementById('learnTutorial').classList.add('active');
-
-        document.getElementById('tutorialControls').style.display = 'block';
-        document.getElementById('practiceControls').style.display = 'none';
-        document.getElementById('quizControls').style.display = 'none';
-    }
-
-    showPracticeControls() {
-        document.querySelectorAll('.btn-outline').forEach(btn => btn.classList.remove('active'));
-        document.getElementById('learnPractice').classList.add('active');
-
-        document.getElementById('tutorialControls').style.display = 'none';
-        document.getElementById('practiceControls').style.display = 'block';
-        document.getElementById('quizControls').style.display = 'none';
-    }
-
-    showQuizControls() {
-        document.querySelectorAll('.btn-outline').forEach(btn => btn.classList.remove('active'));
-        document.getElementById('learnQuiz').classList.add('active');
-
-        document.getElementById('tutorialControls').style.display = 'none';
-        document.getElementById('practiceControls').style.display = 'none';
-        document.getElementById('quizControls').style.display = 'block';
-    }
+    // ------------------------------------------------------------ tutorial
 
     startTutorial() {
-        const problemType = document.getElementById('tutorialProblem').value;
-        this.tutorialData = this.generateTutorialData(problemType);
-        this.currentTutorialStep = 0;
-        this.showTutorialModal();
-        this.updateTutorialStep();
+        const problem = TUTORIALS[$('tutorialProblem').value];
+        const result = this.solve(problem.numVars, problem.minterms, problem.dontCares);
+        this.tutorial = { problem, result, steps: this.tutorialSteps(problem, result), index: 0 };
+        this.openModal('tutorialModal');
+        this.renderStep();
     }
 
-    generateTutorialData(problemType) {
-        const tutorials = {
-            simple: {
-                problem: { vars: 2, minterms: [0, 1], dontCares: [] },
-                steps: [
-                    {
-                        title: "Step 1: Understanding the Problem",
-                        description: "We have a 2-variable K-Map with minterms m(0,1). This means we need to cover cells 0 and 1 in the K-Map.",
-                        visualization: "kmap-2var-empty"
-                    },
-                    {
-                        title: "Step 2: Plotting the Minterms",
-                        description: "Let's plot the minterms on the K-Map. Cell 0 (A'B') and cell 1 (A'B) are marked with 1s.",
-                        visualization: "kmap-2var-plotted"
-                    },
-                    {
-                        title: "Step 3: Finding Groups",
-                        description: "We need to find the largest rectangular groups of 1s. Here we can group cells 0 and 1 together in a horizontal group.",
-                        visualization: "kmap-2var-group"
-                    },
-                    {
-                        title: "Step 4: Determining the Expression",
-                        description: "The horizontal group covers cells where A' is constant and B changes. This gives us the expression A'.",
-                        visualization: "kmap-2var-final"
-                    }
-                ]
+    tutorialSteps(problem, result) {
+        const { numVars, dontCares } = problem;
+        const L = kmapLayout(numVars);
+        const vars = VAR_NAMES.slice(0, numVars);
+        const rowVars = vars.slice(L.subBits, L.subBits + L.rowBits).join('');
+        const colVars = vars.slice(L.subBits + L.rowBits).join('');
+        const essentials = result.primes.filter(p => p.essential);
+        const chosenRest = result.terms.filter(t => !t.essential);
+
+        // For each essential prime, a minterm nothing else covers.
+        const coverCount = new Map();
+        for (const p of result.primes) for (const m of p.minterms) if (problem.minterms.includes(m)) coverCount.set(m, (coverCount.get(m) ?? 0) + 1);
+        const reason = p => p.minterms.find(m => coverCount.get(m) === 1);
+
+        const steps = [
+            {
+                title: 'The problem',
+                text: `We will minimise ${problemText(problem)}. Rows are labelled by ${rowVars} and columns by ${colVars}, both in Gray-code order (00, 01, 11, 10), so neighbouring cells, including those across the wrap-around edges, differ in exactly one variable. The small number in each cell is its minterm index.`,
+                blank: true,
             },
-            medium: {
-                problem: { vars: 3, minterms: [0, 1, 2, 3], dontCares: [] },
-                steps: [
-                    {
-                        title: "Step 1: Understanding the 3-Variable Problem",
-                        description: "We have minterms m(0,1,2,3). Let's plot these on a 3-variable K-Map.",
-                        visualization: "kmap-3var-empty"
-                    },
-                    {
-                        title: "Step 2: Plotting Minterms",
-                        description: "Plotting the minterms: 0(A'B'C'), 1(A'B'C), 2(A'BC'), and 3(A'BC).",
-                        visualization: "kmap-3var-plotted"
-                    },
-                    {
-                        title: "Step 3: Finding Optimal Groups",
-                        description: "We can group all four cells in the first row together, which gives us the simplest solution.",
-                        visualization: "kmap-3var-group"
-                    },
-                    {
-                        title: "Step 4: The Minimized Expression",
-                        description: "The 4-cell horizontal group covers cells where A'B' is constant and C changes. This gives us A'B' as our minimized expression!",
-                        visualization: "kmap-3var-final"
-                    }
-                ]
+            {
+                title: 'Plot the function',
+                text: `Write 1 in each minterm cell and 0 elsewhere.${dontCares.length ? ` Cells ${formatIndexList(dontCares)} are don't cares (X): we may treat each as 1 or 0, whichever gives larger groups.` : ''}`,
             },
-            complex: {
-                problem: { vars: 4, minterms: [0, 1, 2, 3, 8, 9, 10, 11], dontCares: [] },
-                steps: [
-                    {
-                        title: "Step 1: Understanding the 4-Variable Problem",
-                        description: "We have minterms m(0,1,2,3,8,9,10,11). This covers two 4-cell groups in the K-Map.",
-                        visualization: "kmap-4var-empty"
-                    },
-                    {
-                        title: "Step 2: Plotting the Minterms",
-                        description: "Plotting all 8 minterms: cells 0-3 in the top-left quadrant and cells 8-11 in the bottom-left quadrant.",
-                        visualization: "kmap-4var-plotted"
-                    },
-                    {
-                        title: "Step 3: Finding Optimal Groups",
-                        description: "We can form two 4-cell groups: one covering cells 0,1,2,3 and another covering cells 8,9,10,11.",
-                        visualization: "kmap-4var-group"
-                    },
-                    {
-                        title: "Step 4: The Minimized Expression",
-                        description: "Each 4-cell group covers where A'B' is constant and C,D change. So we get A'B' + A'B' = A'B' as our final expression!",
-                        visualization: "kmap-4var-final"
-                    }
-                ]
-            }
+            {
+                title: 'Find the prime implicants',
+                text: `A prime implicant is a largest-possible rectangle of 1s (and Xs) whose size is a power of two (1, 2, 4, 8…), where groups may wrap around the edges. This map has ${result.primes.length}: ${result.primes.map(p => p.text).join(', ')}.`,
+                loops: result.primes,
+            },
+            {
+                title: 'Take the essential prime implicants',
+                text: essentials.length
+                    ? `A prime implicant is essential when it is the only one covering some 1. ${essentials.map(p => `${p.text} is the only group covering minterm ${reason(p)}`).join('; ')}. Every minimal answer must contain these.`
+                    : 'No prime implicant is essential here: every 1 is covered by at least two groups, so we must choose among them.',
+                loops: essentials,
+            },
+        ];
+        if (chosenRest.length) {
+            steps.push({
+                title: 'Cover the remaining 1s',
+                text: `${essentials.length ? 'Some 1s are still uncovered. ' : ''}The fewest extra groups that cover them, using the fewest literals, are ${chosenRest.map(t => t.text).join(', ')}.`,
+                loops: result.terms,
+            });
+        }
+        steps.push(
+            {
+                title: 'Read off each group',
+                text: result.terms.map(t => explainTerm(t, numVars)).join(' '),
+                loops: result.terms,
+            },
+            {
+                title: 'The minimal expression',
+                text: `OR the terms together: F = ${result.expression}. This uses ${result.terms.length} term${result.terms.length === 1 ? '' : 's'} and ${result.terms.reduce((s, t) => s + t.literals.length, 0)} literals, the minimum possible.`,
+                loops: result.terms,
+            },
+        );
+        return steps;
+    }
+
+    stepTutorial(delta) {
+        const t = this.tutorial;
+        if (!t) return;
+        if (t.index + delta >= t.steps.length) {
+            this.closeModal('tutorialModal');
+            this.notify('Tutorial complete. Try a practice problem next!');
+            return;
+        }
+        t.index = Math.max(0, t.index + delta);
+        this.renderStep();
+    }
+
+    renderStep() {
+        const { problem, steps, index } = this.tutorial;
+        const step = steps[index];
+        $('stepTitle').textContent = `Step ${index + 1}: ${step.title}`;
+        $('stepDescription').textContent = step.text;
+        $('currentStep').textContent = index + 1;
+        $('totalSteps').textContent = steps.length;
+        $('prevStep').disabled = index === 0;
+        $('nextStep').textContent = index === steps.length - 1 ? 'Finish' : 'Next';
+
+        const on = new Set(problem.minterms);
+        const dc = new Set(problem.dontCares);
+        const map = renderKMap({ numVars: problem.numVars, value: m => (on.has(m) ? 1 : dc.has(m) ? 2 : 0), blank: !!step.blank });
+        $('stepVisualization').replaceChildren(map.root);
+        if (step.loops?.length) drawLoops(map, step.loops);
+    }
+
+    // ------------------------------------------------------------ practice
+
+    newPractice() {
+        const numVars = PRACTICE[$('practiceDifficulty').value];
+        const problem = randomProblem(numVars, { dcRate: numVars > 2 ? 0.1 : 0 });
+        const result = this.solve(numVars, problem.minterms, problem.dontCares);
+        this.practice = { problem, result };
+        this.presentProblem(problem, { solveNow: false });
+        // presentProblem switches to minterm mode; come back to the practice panel.
+        $('modeLearn').click();
+        $('learnPractice').click();
+        $('practicePrompt').textContent = `Minimise ${problemText(problem)}. The map is loaded in the minterm fields; work it out, then type your answer.`;
+        $('practiceAnswer').value = '';
+        $('practiceAnswer').focus();
+        $('practiceFeedback').textContent = '';
+        $('practiceFeedback').className = 'practice-feedback';
+        $('practiceWork').hidden = false;
+    }
+
+    checkPractice() {
+        if (!this.practice) return;
+        const { problem, result } = this.practice;
+        const feedback = $('practiceFeedback');
+        const say = (text, kind) => {
+            feedback.textContent = text;
+            feedback.className = `practice-feedback ${kind}`;
         };
-
-        return tutorials[problemType];
-    }
-
-    showTutorialModal() {
-        document.getElementById('tutorialModal').style.display = 'flex';
-    }
-
-    closeTutorial() {
-        document.getElementById('tutorialModal').style.display = 'none';
-        this.currentTutorialStep = 0;
-    }
-
-    updateTutorialStep() {
-        const step = this.tutorialData.steps[this.currentTutorialStep];
-        const totalSteps = this.tutorialData.steps.length;
-
-        document.getElementById('stepTitle').textContent = step.title;
-        document.getElementById('stepDescription').textContent = step.description;
-        document.getElementById('currentStep').textContent = this.currentTutorialStep + 1;
-        document.getElementById('totalSteps').textContent = totalSteps;
-
-        // Update navigation buttons
-        document.getElementById('prevStep').disabled = this.currentTutorialStep === 0;
-        document.getElementById('nextStep').textContent =
-            this.currentTutorialStep === totalSteps - 1 ? 'Finish' : 'Next';
-
-        // Update visualization
-        this.updateTutorialVisualization(step.visualization);
-    }
-
-    updateTutorialVisualization(visualizationType) {
-        const container = document.getElementById('stepVisualization');
-        container.innerHTML = '';
-
-        // Get the problem data for this tutorial
-        const problem = this.tutorialData.problem;
-
-        // Create the K-Map using the same structure as the main application
-        const kmapContainer = document.createElement('div');
-        kmapContainer.className = 'kmap-container';
-
-        const kmapWrapper = document.createElement('div');
-        kmapWrapper.className = 'kmap-wrapper';
-        kmapContainer.appendChild(kmapWrapper);
-
-        const table = this.createKMapTableForTutorial(problem.vars, problem.minterms, problem.dontCares, visualizationType);
-        kmapWrapper.appendChild(table);
-
-        // Remove scaling to prevent size issues
-        // kmapContainer.style.transform = 'scale(0.8)';
-        // kmapContainer.style.transformOrigin = 'top left';
-        // kmapContainer.style.marginBottom = '1rem';
-
-        container.appendChild(kmapContainer);
-    }
-
-    createKMapTableForTutorial(numVars, minterms, dontCares, stage) {
-        // Parse the stage from the visualization type
-        const stageType = stage.split('-').pop(); // 'empty', 'plotted', 'group', 'final'
-        
-        // Use the same table creation logic as the main application
-        const table = document.createElement('table');
-        table.className = 'kmap-table';
-
-        if (numVars === 2) {
-            return this.createKMap2VarTutorial(table, minterms, dontCares, stageType);
-        } else if (numVars === 3) {
-            return this.createKMap3VarTutorial(table, minterms, dontCares, stageType);
-        } else if (numVars === 4) {
-            return this.createKMap4VarTutorial(table, minterms, dontCares, stageType);
+        const input = $('practiceAnswer').value.replace(/^\s*F\s*=\s*/i, '');
+        let yours;
+        try {
+            yours = new Set(parseExpression(input, problem.numVars));
+        } catch (err) {
+            if (err instanceof ParseError) return say(err.message, 'error');
+            throw err;
         }
-
-        return table;
-    }
-
-    createKMap2VarTutorial(table, minterms, dontCares, stageType) {
-        const thead = document.createElement('thead');
-        const headerRow = document.createElement('tr');
-        headerRow.innerHTML = `
-            <th></th>
-            <th><span class="overline">B</span><sub>0</sub></th>
-            <th>B<sub>1</sub></th>
-        `;
-        thead.appendChild(headerRow);
-        table.appendChild(thead);
-
-        const tbody = document.createElement('tbody');
-
-        for (let a = 0; a < 2; a++) {
-            const row = document.createElement('tr');
-            const header = document.createElement('th');
-            if (a === 0) {
-                header.innerHTML = '<span class="overline">A</span><sub>0</sub>';
-            } else {
-                header.innerHTML = 'A<sub>1</sub>';
-            }
-            row.appendChild(header);
-
-            for (let b = 0; b < 2; b++) {
-                const minterm = a * 2 + b;
-                const cell = this.createTutorialCell(minterm, minterms, dontCares, stageType, a, b, [0, 1]);
-                row.appendChild(cell);
-            }
-
-            tbody.appendChild(row);
+        const on = new Set(problem.minterms);
+        const dc = new Set(problem.dontCares);
+        const wrong = [];
+        for (let m = 0; m < 1 << problem.numVars; m++) {
+            if (!dc.has(m) && yours.has(m) !== on.has(m)) wrong.push(m);
         }
-
-        table.appendChild(tbody);
-        return table;
-    }
-
-    createTutorialCell(minterm, minterms, dontCares, stageType, row, col, groupedMinterms = []) {
-        const cell = document.createElement('td');
-
-        const isMinterm = minterms.includes(minterm);
-        const isDontCare = dontCares.includes(minterm);
-
-        // Set content based on stage
-        if (stageType === 'empty') {
-            // Empty cells for initial step
-            cell.textContent = '';
-            cell.className = 'cell-zero'; // Default styling
+        if (wrong.length) {
+            return say(`Not quite: your expression is wrong at minterm${wrong.length > 1 ? 's' : ''} ${formatIndexList(wrong.slice(0, 8))}${wrong.length > 8 ? '…' : ''}.`, 'error');
+        }
+        // Equivalent. Minimality is only judged for a plain sum of products.
+        const best = result.terms.reduce((s, t) => s + t.literals.length, 0);
+        if (!/^[\sa-f'’′!~¬+*·.&]*$/i.test(input)) {
+            return say(`Correct! As a sum of products the minimum is F = ${result.expression}.`, 'success');
+        }
+        const terms = input.split('+').map(t => t.trim()).filter(Boolean);
+        const literals = (input.match(/[a-f]/gi) ?? []).length;
+        if (terms.length <= result.terms.length && literals <= best) {
+            say(`Correct, and minimal! F = ${result.expression}`, 'success');
         } else {
-            // Show content for plotted, group, final stages
-            if (isDontCare) {
-                cell.textContent = 'X';
-                cell.className = 'cell-dontcare';
-            } else if (isMinterm) {
-                cell.textContent = '1';
-                cell.className = 'cell-one';
-            } else {
-                cell.textContent = '0';
-                cell.className = 'cell-zero';
-            }
-        }
-
-        // Add grouping highlights for tutorial
-        if (stageType === 'group' && groupedMinterms.includes(minterm)) {
-            cell.classList.add('grouped-tutorial');
-        }
-        if (stageType === 'final' && groupedMinterms.includes(minterm)) {
-            cell.classList.add('highlighted-tutorial');
-        }
-
-        cell.dataset.minterm = minterm;
-        cell.dataset.row = row;
-        cell.dataset.col = col;
-
-        return cell;
-    }
-    createKMap3VarTutorial(table, minterms, dontCares, stageType) {
-        const thead = document.createElement('thead');
-        const headerRow = document.createElement('tr');
-
-        headerRow.innerHTML = `
-            <th></th>
-            <th><span class="overline">B</span><span class="overline">C</span><sub>00</sub></th>
-            <th><span class="overline">B</span>C<sub>01</sub></th>
-            <th>BC<sub>11</sub></th>
-            <th>B<span class="overline">C</span><sub>10</sub></th>
-        `;
-
-        thead.appendChild(headerRow);
-        table.appendChild(thead);
-
-        const tbody = document.createElement('tbody');
-
-        for (let a = 0; a < 2; a++) {
-            const row = document.createElement('tr');
-            const header = document.createElement('th');
-            if (a === 0) {
-                header.innerHTML = '<span class="overline">A</span><sub>0</sub>';
-            } else {
-                header.innerHTML = 'A<sub>1</sub>';
-            }
-            row.appendChild(header);
-
-            for (let bcIdx = 0; bcIdx < 4; bcIdx++) {
-                const bc = [0, 1, 3, 2][bcIdx]; // Gray code order
-                const minterm = a * 4 + bc;
-                const cell = this.createTutorialCell(minterm, minterms, dontCares, stageType, a, bcIdx, [0, 1, 2, 3]);
-                row.appendChild(cell);
-            }
-            tbody.appendChild(row);
-        }
-
-        table.appendChild(tbody);
-        return table;
-    }
-
-    createKMap4VarTutorial(table, minterms, dontCares, stageType) {
-        const thead = document.createElement('thead');
-        const headerRow = document.createElement('tr');
-
-        headerRow.innerHTML = `
-            <th></th>
-            <th><span class="overline">C</span><span class="overline">D</span><sub>00</sub></th>
-            <th><span class="overline">C</span>D<sub>01</sub></th>
-            <th>CD<sub>11</sub></th>
-            <th>C<span class="overline">D</span><sub>10</sub></th>
-        `;
-
-        thead.appendChild(headerRow);
-        table.appendChild(thead);
-
-        const tbody = document.createElement('tbody');
-
-        for (let abIdx = 0; abIdx < 4; abIdx++) {
-            const ab = [0, 1, 3, 2][abIdx]; // Gray code order
-            const row = document.createElement('tr');
-            const header = document.createElement('th');
-            const abBinary = ab.toString(2).padStart(2, '0');
-            let label = '';
-
-            if (abBinary === '00') {
-                label = '<span class="overline">A</span><span class="overline">B</span><sub>00</sub>';
-            } else if (abBinary === '01') {
-                label = '<span class="overline">A</span>B<sub>01</sub>';
-            } else if (abBinary === '11') {
-                label = 'AB<sub>11</sub>';
-            } else if (abBinary === '10') {
-                label = 'A<span class="overline">B</span><sub>10</sub>';
-            }
-
-            header.innerHTML = label;
-            row.appendChild(header);
-
-            for (let cdIdx = 0; cdIdx < 4; cdIdx++) {
-                const cd = [0, 1, 3, 2][cdIdx]; // Gray code order
-                const minterm = (ab << 2) | cd;
-                const cell = this.createTutorialCell(minterm, minterms, dontCares, stageType, abIdx, cdIdx, [0, 1, 2, 3, 8, 9, 10, 11]);
-                row.appendChild(cell);
-            }
-            tbody.appendChild(row);
-        }
-
-        table.appendChild(tbody);
-        return table;
-    }
-
-    previousTutorialStep() {
-        if (this.currentTutorialStep > 0) {
-            this.currentTutorialStep--;
-            this.updateTutorialStep();
+            say(`Correct, but not minimal. The minimum is ${result.terms.length} term${result.terms.length === 1 ? '' : 's'} with ${best} literals: can you find larger groups?`, 'warning');
         }
     }
 
-    nextTutorialStep() {
-        const totalSteps = this.tutorialData.steps.length;
-        if (this.currentTutorialStep < totalSteps - 1) {
-            this.currentTutorialStep++;
-            this.updateTutorialStep();
-        } else {
-            this.closeTutorial();
-            this.showNotification('Tutorial completed! Try a practice problem.', 'success');
-        }
-    }
-
-    generatePracticeProblem() {
-        const difficulty = document.getElementById('practiceDifficulty').value;
-
-        // Generate a random problem based on difficulty
-        const problem = this.generateRandomKMapProblem(difficulty);
-
-        // Set up the problem in the main interface
-        document.getElementById('variables').value = problem.vars;
-        document.getElementById('minterms').value = problem.minterms.join(', ');
-        document.getElementById('dontcares').value = problem.dontCares.join(', ');
-
-        // Switch to minterm mode and solve
-        this.switchInputMode('minterm');
-        document.getElementById('solveBtn').style.display = 'block';
-        document.getElementById('solveBtn').click();
-
-        // Show hint after a delay
-        this.showHint(`Practice Problem (${difficulty}): Try to find the minimized expression.`);
-    }
-
-    generateRandomKMapProblem(difficulty) {
-        const maxMinterms = { easy: 4, medium: 8, hard: 16 };
-        const numVars = { easy: 2, medium: 3, hard: 4 };
-        const vars = numVars[difficulty];
-        const totalCells = Math.pow(2, vars);
-
-        // Generate random number of minterms (2-4 for easy, 3-6 for medium, 4-8 for hard)
-        const minMinterms = difficulty === 'easy' ? 2 : difficulty === 'medium' ? 3 : 4;
-        const maxMintermsCount = maxMinterms[difficulty];
-        const numMinterms = minMinterms + Math.floor(Math.random() * (maxMintermsCount - minMinterms + 1));
-
-        // Generate unique random minterms
-        const minterms = [];
-        const available = Array.from({length: totalCells}, (_, i) => i);
-
-        for (let i = 0; i < numMinterms; i++) {
-            const randomIndex = Math.floor(Math.random() * available.length);
-            minterms.push(available.splice(randomIndex, 1)[0]);
-        }
-
-        minterms.sort((a, b) => a - b);
-
-        // Sometimes add don't cares (20% chance)
-        const dontCares = [];
-        if (Math.random() < 0.2) {
-            const remainingCells = available.filter(cell => !minterms.includes(cell));
-            const numDontCares = Math.min(remainingCells.length, Math.floor(Math.random() * 3) + 1);
-            for (let i = 0; i < numDontCares; i++) {
-                const randomIndex = Math.floor(Math.random() * remainingCells.length);
-                dontCares.push(remainingCells.splice(randomIndex, 1)[0]);
-            }
-            dontCares.sort((a, b) => a - b);
-        }
-
-        return { vars, minterms, dontCares };
-    }
-
-    loadQuizData() {
-        // Generate random quiz questions instead of hardcoded ones
-        this.quizData = this.generateRandomQuizData();
-    }
-
-    generateRandomQuizData() {
-        const quizData = {
-            beginner: [],
-            intermediate: [],
-            advanced: []
-        };
-
-        // Generate beginner questions
-        for (let i = 0; i < 5; i++) {
-            quizData.beginner.push(this.generateBeginnerQuestion());
-        }
-
-        // Generate intermediate questions
-        for (let i = 0; i < 5; i++) {
-            quizData.intermediate.push(this.generateIntermediateQuestion());
-        }
-
-        // Generate advanced questions
-        for (let i = 0; i < 5; i++) {
-            quizData.advanced.push(this.generateAdvancedQuestion());
-        }
-
-        return quizData;
-    }
-
-    generateBeginnerQuestion() {
-        const questionTypes = [
-            () => {
-                const vars = 2 + Math.floor(Math.random() * 3); // 2-4 variables
-                const maxCells = Math.pow(2, vars);
-                return {
-                    question: `What is the maximum number of cells in a ${vars}-variable K-Map?`,
-                    answers: [
-                        (maxCells / 4).toString(),
-                        maxCells.toString(),
-                        (maxCells * 2).toString(),
-                        (maxCells * 4).toString()
-                    ],
-                    correct: "B",
-                    explanation: `A ${vars}-variable K-Map has 2^${vars} = ${maxCells} cells.`
-                };
-            },
-            () => {
-                const groups = ["2 cells in a diagonal", "4 cells in a square", "8 cells in a rectangle", "All of the above"];
-                return {
-                    question: "Which of these represents a valid K-Map group?",
-                    answers: groups,
-                    correct: "D",
-                    explanation: "Groups can be any rectangular power-of-2 number of cells."
-                };
-            },
-            () => {
-                return {
-                    question: "What does a 'don't care' (X) in a K-Map represent?",
-                    answers: ["Invalid input", "Input never occurs", "Can be either 0 or 1", "Logic error"],
-                    correct: "C",
-                    explanation: "Don't cares can be treated as either 0 or 1 to help minimization."
-                };
-            }
-        ];
-
-        return questionTypes[Math.floor(Math.random() * questionTypes.length)]();
-    }
-
-    generateIntermediateQuestion() {
-        const questionTypes = [
-            () => {
-                const grayCodes = ["00 → 01 → 11 → 10", "00 → 01 → 10 → 11", "00 → 10 → 01 → 11", "00 → 11 → 01 → 10"];
-                return {
-                    question: "In Gray code ordering for 2 variables, what is the correct sequence?",
-                    answers: grayCodes,
-                    correct: "A",
-                    explanation: "Gray code: 00 → 01 → 11 → 10 (only one bit changes at a time)."
-                };
-            },
-            () => {
-                const vars = 2 + Math.floor(Math.random() * 3); // 2-4 variables
-                const maxGroup = Math.pow(2, vars);
-                return {
-                    question: `What is the size of the largest possible group in a ${vars}-variable K-Map?`,
-                    answers: [
-                        (maxGroup / 4).toString() + " cells",
-                        (maxGroup / 2).toString() + " cells",
-                        maxGroup.toString() + " cells",
-                        (maxGroup * 2).toString() + " cells"
-                    ],
-                    correct: "C",
-                    explanation: `Maximum group size is ${maxGroup} cells (2^${vars}) in a ${vars}-variable K-Map.`
-                };
-            },
-            () => {
-                const expressions = ["A'B'", "CD'", "A'D'", "BC'"];
-                const randomExpr = expressions[Math.floor(Math.random() * expressions.length)];
-                return {
-                    question: `Which variable combination represents the group covering cells where ${randomExpr} is constant?`,
-                    answers: expressions,
-                    correct: String.fromCharCode(65 + expressions.indexOf(randomExpr)), // A, B, C, D
-                    explanation: `The expression ${randomExpr} represents the common terms in that group.`
-                };
-            }
-        ];
-
-        return questionTypes[Math.floor(Math.random() * questionTypes.length)]();
-    }
-
-    generateAdvancedQuestion() {
-        const questionTypes = [
-            () => {
-                const allMinterms = Math.floor(Math.random() * 4) + 2; // 2-5 variables
-                const totalCells = Math.pow(2, allMinterms);
-                return {
-                    question: `What is the minimum number of prime implicants needed to cover all minterms in f = Σm(${Array.from({length: totalCells}, (_, i) => i).join(',')})?`,
-                    answers: ["1", "2", "3", "4"],
-                    correct: "A",
-                    explanation: `All ${totalCells} cells can be covered by one ${totalCells}-cell group, giving expression '1'.`
-                };
-            },
-            () => {
-                return {
-                    question: "In the Quine-McCluskey method, what does 'essential prime implicant' mean?",
-                    answers: ["Largest group", "Covers most minterms", "Only implicant covering certain minterm", "Simplest expression"],
-                    correct: "C",
-                    explanation: "An essential prime implicant is the only one that covers a particular minterm."
-                };
-            },
-            () => {
-                return {
-                    question: "What is the complexity order of the Quine-McCluskey algorithm?",
-                    answers: ["O(n)", "O(n²)", "O(2^n)", "O(n!)"],
-                    correct: "C",
-                    explanation: "Quine-McCluskey has exponential time complexity O(2^n) in the worst case."
-                };
-            }
-        ];
-
-        return questionTypes[Math.floor(Math.random() * questionTypes.length)]();
-    }
+    // ------------------------------------------------------------ quiz
 
     startQuiz() {
-        const difficulty = document.getElementById('quizDifficulty').value;
-        this.currentQuizQuestion = 0;
-        this.quizScore = 0;
-        this.showQuizModal();
-        this.showQuizQuestion();
+        const level = $('quizDifficulty').value;
+        // One question of each kind before any kind repeats.
+        const makers = this.questionMakers(level);
+        const seen = new Set();
+        const questions = [];
+        let deck = [];
+        for (let tries = 0; questions.length < QUIZ_LENGTH && tries < 100; tries++) {
+            if (!deck.length) deck = shuffle(makers);
+            const q = deck.pop()();
+            if (!seen.has(q.question)) {
+                seen.add(q.question);
+                questions.push(q);
+            }
+        }
+        this.quiz = { questions, index: 0, score: 0 };
+        $('quizContent').hidden = false;
+        $('quizResults').hidden = true;
+        this.openModal('quizModal');
+        this.showQuestion();
     }
 
-    showQuizModal() {
-        document.getElementById('quizModal').style.display = 'flex';
-        document.getElementById('quizContent').style.display = 'block';
-        document.getElementById('quizResults').style.display = 'none';
+    /** Builds a question from the correct answer and distinct wrong ones. */
+    static question(question, correct, wrong, explanation, problem = null) {
+        const choices = shuffle([correct, ...wrong.filter((w, i, a) => w !== correct && a.indexOf(w) === i).slice(0, 3)]);
+        return { question, choices, correct: choices.indexOf(correct), explanation, problem };
     }
 
-    closeQuiz() {
-        document.getElementById('quizModal').style.display = 'none';
+    minimalSOPQuestion(numVars, dontCares) {
+        const problem = randomProblem(numVars, { dcRate: dontCares ? 0.12 : 0 });
+        const right = this.solve(numVars, problem.minterms, problem.dontCares);
+        // Wrong answers: the minimal forms of functions one cell away.
+        const wrong = new Set();
+        for (let tries = 0; wrong.size < 3 && tries < 50; tries++) {
+            const flip = randInt(1 << numVars);
+            if (problem.dontCares.includes(flip)) continue;
+            const on = problem.minterms.includes(flip) ? problem.minterms.filter(m => m !== flip) : [...problem.minterms, flip];
+            const expr = this.solve(numVars, on, problem.dontCares).expression;
+            if (expr !== right.expression) wrong.add(expr);
+        }
+        return EducationalFeatures.question(
+            `What is the minimal sum of products for ${problemText(problem)}?`,
+            right.expression,
+            [...wrong],
+            `Grouping gives F = ${right.expression}. ${right.terms.map(t => `${t.text} covers m(${formatIndexList(t.minterms)})`).join('; ')}.`,
+            problem,
+        );
     }
 
-    showQuizQuestion() {
-        const difficulty = document.getElementById('quizDifficulty').value;
-        const question = this.quizData[difficulty][this.currentQuizQuestion];
+    primeCountQuestion(numVars) {
+        const problem = randomProblem(numVars);
+        const r = this.solve(numVars, problem.minterms, problem.dontCares);
+        const n = r.primes.length;
+        return EducationalFeatures.question(
+            `How many prime implicants does ${problemText(problem)} have?`,
+            String(n),
+            [n + 1, n - 1, n + 2, n - 2].filter(k => k >= 1).map(String),
+            `The prime implicants are ${r.primes.map(p => p.text).join(', ')}.`,
+            problem,
+        );
+    }
 
-        document.getElementById('quizQuestion').textContent =
-            `Question ${this.currentQuizQuestion + 1}: ${question.question}`;
+    termQuestion(numVars) {
+        // A random cube with one or two free variables (and at least one literal).
+        const full = (1 << numVars) - 1;
+        let mask;
+        do mask = full & ~((1 << randInt(numVars)) | (Math.random() < 0.5 ? 1 << randInt(numVars) : 0));
+        while (mask === 0);
+        const value = randInt(1 << numVars) & mask;
+        const right = cubeText(mask, value, numVars);
+        // Wrong answers: the same variables with other polarities, then
+        // cubes over other variables.
+        const wrong = [];
+        for (let v = 0; v <= full; v++) if ((v & mask) === v && v !== value) wrong.push(cubeText(mask, v, numVars));
+        for (let other = 1; other <= full; other++) {
+            if (other !== mask) wrong.push(cubeText(other, value & other, numVars));
+        }
+        const ms = cubeMinterms(mask, value, numVars);
+        return EducationalFeatures.question(
+            `In a ${numVars}-variable K-map, which product term is the group of cells m(${formatIndexList(ms)})?`,
+            right,
+            [...shuffle(wrong.slice(0, (1 << mask.toString(2).replace(/0/g, '').length) - 1)), ...shuffle(wrong)],
+            `Across those cells only ${right}'s variables stay constant; the others take every value.`,
+        );
+    }
 
-        const answerBtns = document.querySelectorAll('.quiz-answer-btn');
-        answerBtns.forEach((btn, index) => {
-            btn.textContent = `${String.fromCharCode(65 + index)}) ${question.answers[index]}`;
+    questionMakers(level) {
+        const cellsQ = () => {
+            const n = 2 + randInt(4);
+            const cells = 2 ** n;
+            return EducationalFeatures.question(
+                `How many cells does a ${n}-variable K-map have?`,
+                String(cells),
+                [cells * 2, cells / 2, n * n + 1, 2 * n + 1, n].map(String),
+                `Each cell is one row of the truth table: 2^${n} = ${cells}.`,
+            );
+        };
+        const beginner = [
+            cellsQ,
+            () => EducationalFeatures.question(
+                'Which of these is a valid K-map group?',
+                '4 cells forming a 2×2 square',
+                ['3 cells in an L shape', '2 diagonally touching cells', '6 cells in a 2×3 block'],
+                'A group must be a rectangle (wrap-around allowed) with a power-of-two number of cells: 1, 2, 4, 8, …',
+            ),
+            () => EducationalFeatures.question(
+                "What does a don't care (X) cell mean?",
+                'The output may be 0 or 1, whichever simplifies more',
+                ['The input is invalid', 'The output must be 0', 'The cell must be grouped alone'],
+                "Don't cares mark inputs that never occur or whose output is irrelevant, so you may include them in groups or not.",
+            ),
+            () => EducationalFeatures.question(
+                'Why are K-map rows and columns in Gray-code order (00, 01, 11, 10)?',
+                'So neighbouring cells differ in exactly one variable',
+                ['So minterms appear in numerical order', 'To make the map square', 'So each row has the same number of 1s'],
+                'Adjacent cells differing in one variable is what lets a pair of 1s merge, eliminating that variable.',
+            ),
+            () => this.termQuestion(2 + randInt(2)),
+        ];
+        const intermediate = [
+            () => EducationalFeatures.question(
+                'Which sequence is the 2-bit Gray code?',
+                '00 → 01 → 11 → 10',
+                ['00 → 01 → 10 → 11', '00 → 10 → 01 → 11', '00 → 11 → 01 → 10'],
+                'Each step changes exactly one bit: 00 → 01 → 11 → 10 (and back to 00).',
+            ),
+            () => {
+                const n = 2 + randInt(3);
+                const free = 1 + randInt(n - 1);
+                return EducationalFeatures.question(
+                    `In a ${n}-variable K-map, how many literals does a group of ${2 ** free} cells have?`,
+                    String(n - free),
+                    [n, n - free + 1, free, Math.max(0, n - free - 1)].map(String),
+                    `A group of 2^${free} cells lets ${free} variable${free > 1 ? 's' : ''} vary, leaving ${n} − ${free} = ${n - free} literal${n - free === 1 ? '' : 's'}.`,
+                );
+            },
+            () => this.minimalSOPQuestion(3, false),
+            () => this.termQuestion(3 + randInt(2)),
+            () => this.primeCountQuestion(3),
+        ];
+        const advanced = [
+            () => this.minimalSOPQuestion(4, false),
+            () => this.minimalSOPQuestion(4, true),
+            () => this.primeCountQuestion(4),
+            () => EducationalFeatures.question(
+                'What makes a prime implicant essential?',
+                'It is the only prime implicant covering some minterm',
+                ['It is the largest group', 'It covers the most minterms', 'It has the fewest literals'],
+                'If a minterm is covered by just one prime implicant, every cover must use that implicant.',
+            ),
+            () => EducationalFeatures.question(
+                'How does the worst-case work of exact two-level minimisation grow with the number of variables?',
+                'Exponentially',
+                ['Linearly', 'Quadratically', 'It is constant'],
+                'A function can have on the order of 3^n / n prime implicants, and choosing a minimum cover is NP-hard.',
+            ),
+        ];
+        return { beginner, intermediate, advanced }[level];
+    }
+
+    showQuestion() {
+        const { questions, index } = this.quiz;
+        const q = questions[index];
+        $('quizQuestion').textContent = `Question ${index + 1} of ${questions.length}: ${q.question}`;
+        const box = $('quizProblem');
+        if (q.problem) {
+            const on = new Set(q.problem.minterms);
+            const dc = new Set(q.problem.dontCares);
+            box.replaceChildren(renderKMap({ numVars: q.problem.numVars, value: m => (on.has(m) ? 1 : dc.has(m) ? 2 : 0) }).root);
+            box.hidden = false;
+        } else {
+            box.replaceChildren();
+            box.hidden = true;
+        }
+        document.querySelectorAll('.quiz-answer-btn').forEach((btn, i) => {
+            btn.textContent = `${'ABCD'[i]}) ${q.choices[i] ?? ''}`;
+            btn.hidden = q.choices[i] === undefined;
             btn.className = 'quiz-answer-btn';
             btn.disabled = false;
         });
-
-        // Create a mini problem visualization if needed
-        this.updateQuizVisualization(question);
+        $('quizExplanation').hidden = true;
+        $('quizNext').hidden = true;
     }
 
-    updateQuizVisualization(question) {
-        const container = document.getElementById('quizProblem');
-        container.innerHTML = '';
-
-        // Add visual aids for certain questions
-        if (question.question.includes("Gray code")) {
-            container.innerHTML = `
-                <div style="font-family: monospace; text-align: center;">
-                    <p>Gray Code Sequence:</p>
-                    <p>00 → 01 → 11 → 10</p>
-                    <p style="margin-top: 1rem;">What comes after 01?</p>
-                </div>
-            `;
-        } else if (question.question.includes("largest possible group")) {
-            container.innerHTML = `
-                <div style="text-align: center;">
-                    <p>4-Variable K-Map has 16 cells</p>
-                    <p>Group sizes must be powers of 2: 1, 2, 4, 8, 16</p>
-                </div>
-            `;
-        }
-    }
-
-    selectQuizAnswer(answer) {
-        const difficulty = document.getElementById('quizDifficulty').value;
-        const question = this.quizData[difficulty][this.currentQuizQuestion];
-        const isCorrect = answer === question.correct;
-
-        // Update button styles
-        const answerBtns = document.querySelectorAll('.quiz-answer-btn');
-        answerBtns.forEach(btn => {
+    answer(choice) {
+        const q = this.quiz.questions[this.quiz.index];
+        const right = choice === q.correct;
+        if (right) this.quiz.score++;
+        document.querySelectorAll('.quiz-answer-btn').forEach((btn, i) => {
             btn.disabled = true;
-            if (btn.dataset.answer === question.correct) {
-                btn.classList.add('correct');
-            } else if (btn.dataset.answer === answer && !isCorrect) {
-                btn.classList.add('incorrect');
-            }
+            if (i === q.correct) btn.classList.add('correct');
+            else if (i === choice) btn.classList.add('incorrect');
         });
-
-        if (isCorrect) {
-            this.quizScore++;
-        }
-
-        // Show explanation and move to next question after delay
-        setTimeout(() => {
-            this.showQuizExplanation(question.explanation, isCorrect);
-        }, 1000);
+        const ex = $('quizExplanation');
+        ex.textContent = `${right ? 'Correct!' : 'Not quite.'} ${q.explanation}`;
+        ex.className = `quiz-explanation ${right ? 'success' : 'error'}`;
+        ex.hidden = false;
+        $('quizNext').textContent = this.quiz.index + 1 < this.quiz.questions.length ? 'Next question' : 'See results';
+        $('quizNext').hidden = false;
+        $('quizNext').focus();
     }
 
-    showQuizExplanation(explanation, isCorrect) {
-        // For now, just show in a simple alert. Could be enhanced with a modal
-        alert(`${isCorrect ? 'Correct!' : 'Incorrect.'} ${explanation}`);
-
-        this.currentQuizQuestion++;
-
-        const difficulty = document.getElementById('quizDifficulty').value;
-        if (this.currentQuizQuestion < this.quizData[difficulty].length) {
-            this.showQuizQuestion();
-        } else {
-            this.showQuizResults();
-        }
-    }
-
-    showQuizResults() {
-        document.getElementById('quizContent').style.display = 'none';
-        document.getElementById('quizResults').style.display = 'block';
-
-        const difficulty = document.getElementById('quizDifficulty').value;
-        const totalQuestions = this.quizData[difficulty].length;
-        const percentage = Math.round((this.quizScore / totalQuestions) * 100);
-
-        document.getElementById('quizScore').textContent = `${this.quizScore}/${totalQuestions}`;
-        document.getElementById('quizTotal').textContent = totalQuestions;
-
-        let feedback = '';
-        if (percentage >= 80) {
-            feedback = 'Excellent! You have a strong understanding of K-Maps.';
-        } else if (percentage >= 60) {
-            feedback = 'Good job! Review the concepts you missed and try again.';
-        } else {
-            feedback = 'Keep studying! Consider going through the tutorial again.';
-        }
-
-        document.getElementById('quizFeedback').textContent = feedback;
-    }
-
-    showHint(message) {
-        const hintPanel = document.getElementById('hintPanel');
-        document.getElementById('hintContent').textContent = message;
-        hintPanel.style.display = 'block';
-
-        // Auto-hide after 10 seconds
-        if (this.hintTimeout) clearTimeout(this.hintTimeout);
-        this.hintTimeout = setTimeout(() => {
-            this.hideHint();
-        }, 10000);
-    }
-
-    hideHint() {
-        document.getElementById('hintPanel').style.display = 'none';
-        if (this.hintTimeout) {
-            clearTimeout(this.hintTimeout);
-            this.hintTimeout = null;
-        }
+    nextQuestion() {
+        this.quiz.index++;
+        if (this.quiz.index < this.quiz.questions.length) return this.showQuestion();
+        const { score, questions } = this.quiz;
+        $('quizContent').hidden = true;
+        $('quizResults').hidden = false;
+        $('quizScore').textContent = score;
+        $('quizTotal').textContent = questions.length;
+        const pct = score / questions.length;
+        $('quizFeedback').textContent =
+            pct >= 0.8 ? 'Excellent! You have a strong grasp of K-maps.' : pct >= 0.6 ? 'Good job! Review the ones you missed and try again.' : 'Keep practising: the tutorial walks through every step.';
     }
 }
